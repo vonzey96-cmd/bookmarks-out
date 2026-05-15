@@ -19,6 +19,7 @@ let categories = [];       // { id, name }[]
 let categoryAssignments = {}; // bookmarkId -> categoryId
 let clickCounts = {};       // url -> click count
 let expandedCats = new Set(); // category IDs that are expanded
+let stackedBookmarks = [];    // [{ id, title, url }]
 
 
 /* ---- Bookmark API wrappers ---- */
@@ -176,6 +177,50 @@ function sortByClicks(bookmarks) {
   });
 }
 
+/* ---- Stack / Dock ---- */
+
+async function loadStackedBookmarks() {
+  const result = await chrome.storage.local.get('bm_stacked');
+  stackedBookmarks = result.bm_stacked || [];
+}
+
+async function saveStackedBookmarks() {
+  await chrome.storage.local.set({ bm_stacked: stackedBookmarks });
+}
+
+async function addToStack(bmId) {
+  const bm = allBookmarks.find(b => b.id === bmId);
+  if (!bm) return false;
+  if (stackedBookmarks.some(s => s.id === bmId)) {
+    showToast('该书签已在叠放中');
+    return false;
+  }
+  if (stackedBookmarks.length >= 10) {
+    showToast('叠放已达上限 (10个)');
+    return false;
+  }
+  stackedBookmarks.push({ id: bm.id, title: bm.title, url: bm.url });
+  await saveStackedBookmarks();
+  renderStack();
+  showToast('已添加到叠放');
+  return true;
+}
+
+async function removeFromStack(bmId) {
+  stackedBookmarks = stackedBookmarks.filter(s => s.id !== bmId);
+  await saveStackedBookmarks();
+  renderStack();
+}
+
+async function clearStack() {
+  if (stackedBookmarks.length === 0) return;
+  if (!confirm('确认清空叠放？')) return;
+  stackedBookmarks = [];
+  await saveStackedBookmarks();
+  renderStack();
+  showToast('叠放已清空');
+}
+
 
 /* ---- UI Helpers ---- */
 
@@ -293,7 +338,12 @@ function renderCategoryView(bookmarksSource) {
   const grid = document.getElementById('bookmarkGrid');
   grid.style.columns = 'none';
 
-  if (categories.length === 0) { showEmptyState(); return; }
+  if (categories.length === 0) {
+    const sa = document.getElementById('stackArea');
+    if (sa) sa.style.display = 'none';
+    showEmptyState();
+    return;
+  }
 
   const groups = {};
   for (const cat of categories) groups[cat.id] = { cat, bookmarks: [] };
@@ -310,9 +360,13 @@ function renderCategoryView(bookmarksSource) {
 
   const catIds = categories.map(c => c.id);
 
-  // Sort bookmarks within each group by click count
+  // Sort bookmarks: categorized by clicks, uncategorized by newest first
   for (const id of Object.keys(groups)) {
-    groups[id].bookmarks = sortByClicks(groups[id].bookmarks);
+    if (id === '_uncategorized') {
+      groups[id].bookmarks = [...groups[id].bookmarks].sort((a, b) => (b.dateAdded || 0) - (a.dateAdded || 0));
+    } else {
+      groups[id].bookmarks = sortByClicks(groups[id].bookmarks);
+    }
   }
 
   const uncatRows = groups['_uncategorized'].bookmarks.length > 0
@@ -328,18 +382,21 @@ function renderCategoryView(bookmarksSource) {
     const rowsCount = group.bookmarks.length;
     // Count clicks for this category (sum of all bookmarks)
     const totalClicks = group.bookmarks.reduce((sum, bm) => sum + (clickCounts[bm.url] || 0), 0);
-    return `<div class="category-card${isExpanded ? ' expanded' : ''}" data-cat-id="${id}">
-      <div class="category-header" data-action="toggle-cat" data-cat-id="${id}">
+    return `<div class="category-card${isExpanded ? ' expanded' : ''}" draggable="true" data-action="toggle-cat" data-cat-id="${id}">
+      <div class="category-header">
+        <span class="cat-drag-handle" title="拖拽排序">
+          <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" stroke-width="2" stroke="currentColor" width="14" height="14"><path stroke-linecap="round" stroke-linejoin="round" d="M3.75 6.75h16.5M3.75 12h16.5m-16.5 5.25h16.5" /></svg>
+        </span>
         <svg class="cat-chevron" xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" stroke-width="2" stroke="currentColor" width="14" height="14"><path stroke-linecap="round" stroke-linejoin="round" d="m8.25 4.5 7.5 7.5-7.5 7.5" /></svg>
-        <span class="category-name category-name-clickable" data-action="rename-cat" data-cat-id="${id}">${escapeHtml(group.cat.name)}</span>
+        <span class="category-name">${escapeHtml(group.cat.name)}</span>
         <span class="category-count">${rowsCount} 个书签</span>
         ${totalClicks > 0 ? `<span class="category-clicks">${totalClicks} 次点击</span>` : ''}
       </div>
       <div class="category-bookmarks"${isExpanded ? '' : ' style="display:none"'}>${rows}</div>
     </div>`;
   }).join('') +
-    `<div class="category-card uncategorized${expandedCats.has('_uncategorized') ? ' expanded' : ''}" data-cat-id="_uncategorized">
-      <div class="category-header" data-action="toggle-cat" data-cat-id="_uncategorized">
+    `<div class="category-card uncategorized${expandedCats.has('_uncategorized') ? ' expanded' : ''}" data-action="toggle-cat" data-cat-id="_uncategorized">
+      <div class="category-header">
         <svg class="cat-chevron" xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" stroke-width="2" stroke="currentColor" width="14" height="14"><path stroke-linecap="round" stroke-linejoin="round" d="m8.25 4.5 7.5 7.5-7.5 7.5" /></svg>
         <span class="category-name" style="color:var(--muted);font-style:italic;">未分类</span>
         <span class="category-count">${groups['_uncategorized'].bookmarks.length} 个书签</span>
@@ -349,6 +406,47 @@ function renderCategoryView(bookmarksSource) {
 
   grid.innerHTML = html;
   updateStats(source.length, categories.length, 'category');
+}
+
+/* ---- Stack render ---- */
+
+const STACK_COLORS = ['#5a7a62','#5a6b7a','#b35a5a','#c8713a','#7a6b5a','#5a7a7a','#7a5a7a','#6b7a5a','#b38a5a','#5a7a8a'];
+
+function stackColor(title) {
+  let h = 0;
+  for (let i = 0; i < (title || '').length; i++) h = title.charCodeAt(i) + ((h << 5) - h);
+  return STACK_COLORS[Math.abs(h) % STACK_COLORS.length];
+}
+
+function stackChar(title) {
+  return (title || '?').trim().charAt(0) || '?';
+}
+
+function renderStack() {
+  const stackArea = document.getElementById('stackArea');
+  const stackTrack = document.getElementById('stackTrack');
+  const stackCount = document.getElementById('stackCount');
+  const stackEmpty = document.getElementById('stackEmpty');
+  if (!stackTrack) return;
+
+  stackCount.textContent = `${stackedBookmarks.length} / 10`;
+
+  if (stackedBookmarks.length === 0) {
+    stackTrack.innerHTML = `<div class="stack-empty" id="stackEmpty">拖拽书签到这里</div>`;
+    return;
+  }
+
+  stackTrack.innerHTML = stackedBookmarks.map((bm, idx) => {
+    const domain = getDomain(bm.url);
+    const safeTitle = escapeHtml(bm.title || domain);
+    const firstChar = stackChar(bm.title);
+    const bgColor = stackColor(bm.title);
+    return `<div class="stack-item" data-action="open" data-id="${bm.id}" data-url="${bm.url}" data-title="${safeTitle}" data-index="${idx}" title="${safeTitle}">
+      <button class="stack-item-remove" data-action="stack-remove" data-id="${bm.id}" title="移出叠放">&times;</button>
+      <span class="stack-item-char" style="background-color:${bgColor}">${escapeHtml(firstChar)}</span>
+      <span class="stack-item-title">${safeTitle}</span>
+    </div>`;
+  }).join('');
 }
 
 function renderDuplicates() {
@@ -419,6 +517,7 @@ async function refreshDashboard() {
   await loadBookmarks();
   await loadCategories();
   await loadClickCounts();
+  await loadStackedBookmarks();
   renderCatBar();
   renderCurrentView();
 }
@@ -426,15 +525,19 @@ async function refreshDashboard() {
 function renderCurrentView() {
   const grid = document.getElementById('bookmarkGrid');
   grid.style.display = '';
+  const stackArea = document.getElementById('stackArea');
 
   // If searching, search all bookmarks and switch to flat view
   const filtered = searchQuery.trim() ? filterBookmarks(searchQuery) : null;
 
   if (currentView === 'category') {
     const source = filtered || allBookmarks;
+    if (stackArea) stackArea.style.display = '';
+    renderStack();
     renderCategoryView(source);
   } else {
     // 'all' view (default)
+    if (stackArea) stackArea.style.display = 'none';
     const source = filtered || allBookmarks;
     renderAllView(source);
   }
@@ -451,11 +554,20 @@ document.addEventListener('click', async (e) => {
 
   // ---- Open bookmark in new tab ----
   if (action === 'open') {
+    // Stack items should also increment click count
     const bmUrl = actionEl.dataset.url;
     if (bmUrl) {
       incrementClickCount(bmUrl);
       window.open(bmUrl, '_blank');
     }
+    return;
+  }
+
+  // ---- Stack item remove ----
+  if (action === 'stack-remove') {
+    e.stopPropagation();
+    const id = actionEl.dataset.id;
+    if (id) removeFromStack(id);
     return;
   }
 
@@ -602,22 +714,6 @@ document.addEventListener('click', async (e) => {
     return;
   }
 
-  // ---- Rename category ----
-  if (action === 'rename-cat') {
-    const catId = actionEl.dataset.catId;
-    if (!catId) return;
-    const cat = categories.find(c => c.id === catId);
-    if (!cat) return;
-    const newName = prompt('重命名分类：', cat.name);
-    if (newName && newName.trim() && newName.trim() !== cat.name) {
-      cat.name = newName.trim();
-      await saveCategories();
-      renderCatBar();
-      renderCurrentView();
-    }
-    return;
-  }
-
   // ---- Delete category ----
   if (action === 'remove-cat') {
     const catId = actionEl.dataset.catId;
@@ -695,13 +791,20 @@ document.addEventListener('input', (e) => {
   }
 });
 
-// ---- Drag and drop: bookmark assignment & category reorder ----
+// ---- Drag and drop: bookmark assignment, category reorder & stack ----
 document.addEventListener('dragstart', (e) => {
   const row = e.target.closest('.bookmark-row');
   if (row) {
     e.dataTransfer.setData('text/plain', row.dataset.id);
     e.dataTransfer.effectAllowed = 'move';
     row.classList.add('dragging');
+    return;
+  }
+  const card = e.target.closest('.category-card[data-cat-id]');
+  if (card && card.dataset.catId !== '_uncategorized') {
+    e.dataTransfer.setData('text/x-category-id', card.dataset.catId);
+    e.dataTransfer.effectAllowed = 'move';
+    card.classList.add('dragging');
     return;
   }
   const pill = e.target.closest('.cat-pill[data-cat-id]');
@@ -713,17 +816,28 @@ document.addEventListener('dragstart', (e) => {
 });
 
 document.addEventListener('dragend', () => {
-  document.querySelectorAll('.bookmark-row.dragging, .cat-pill.dragging').forEach(el => el.classList.remove('dragging'));
-  document.querySelectorAll('.cat-pill.drop-active, .category-card.drop-active').forEach(el => el.classList.remove('drop-active'));
+  document.querySelectorAll('.bookmark-row.dragging, .cat-pill.dragging, .category-card.dragging')
+    .forEach(el => el.classList.remove('dragging'));
+  document.querySelectorAll('.cat-pill.drop-active, .category-card.drop-active, .stack-area.drag-over')
+    .forEach(el => el.classList.remove('drop-active', 'drag-over'));
 });
 
 document.addEventListener('dragover', (e) => {
-  if (e.dataTransfer.types.includes('text/x-category-id')) {
-    const pill = e.target.closest('.cat-pill[data-cat-id]');
-    if (!pill) return;
+  // Allow dropping bookmarks onto stack area
+  const stackArea = e.target.closest('.stack-area');
+  if (stackArea && e.dataTransfer.types.includes('text/plain')) {
     e.preventDefault();
     e.dataTransfer.dropEffect = 'move';
-    pill.classList.add('drop-active');
+    stackArea.classList.add('drag-over');
+    return;
+  }
+
+  if (e.dataTransfer.types.includes('text/x-category-id')) {
+    const catTarget = e.target.closest('.cat-pill[data-cat-id], .category-card[data-cat-id]');
+    if (!catTarget) return;
+    e.preventDefault();
+    e.dataTransfer.dropEffect = 'move';
+    catTarget.classList.add('drop-active');
     return;
   }
   const target = e.target.closest('.cat-pill[data-cat-id], .category-card[data-cat-id]');
@@ -734,6 +848,12 @@ document.addEventListener('dragover', (e) => {
 });
 
 document.addEventListener('dragleave', (e) => {
+  const stackArea = e.target.closest('.stack-area');
+  if (stackArea) {
+    if (e.relatedTarget && stackArea.contains(e.relatedTarget)) return;
+    stackArea.classList.remove('drag-over');
+    return;
+  }
   const target = e.target.closest('.cat-pill[data-cat-id], .category-card[data-cat-id]');
   if (!target) return;
   if (e.relatedTarget && target.contains(e.relatedTarget)) return;
@@ -741,13 +861,25 @@ document.addEventListener('dragleave', (e) => {
 });
 
 document.addEventListener('drop', (e) => {
+  // Drop onto stack area
+  const stackArea = e.target.closest('.stack-area');
+  if (stackArea) {
+    e.preventDefault();
+    stackArea.classList.remove('drag-over');
+    const bmId = e.dataTransfer.getData('text/plain');
+    if (bmId) {
+      addToStack(bmId);
+    }
+    return;
+  }
+
   const target = e.target.closest('.cat-pill[data-cat-id], .category-card[data-cat-id]');
   if (!target) return;
   e.preventDefault();
   const catId = target.dataset.catId;
   target.classList.remove('drop-active');
 
-  // Category reorder
+  // Category reorder (dragging a category card/pill)
   const draggedCatId = e.dataTransfer.getData('text/x-category-id');
   if (draggedCatId) {
     if (draggedCatId === catId) return;
@@ -765,7 +897,7 @@ document.addEventListener('drop', (e) => {
     return;
   }
 
-  // Bookmark assignment
+  // Bookmark assignment to category
   const bmId = e.dataTransfer.getData('text/plain');
   if (!bmId || !catId) return;
   if (catId === '_uncategorized') {
@@ -780,9 +912,24 @@ document.addEventListener('drop', (e) => {
 
 // ---- Double-click to rename category ----
 document.addEventListener('dblclick', async (e) => {
+  const card = e.target.closest('.category-card[data-cat-id]');
+  if (card && card.dataset.catId !== '_uncategorized') {
+    const catId = card.dataset.catId;
+    const cat = categories.find(c => c.id === catId);
+    if (!cat) return;
+    const newName = prompt('重命名分类：', cat.name);
+    if (newName && newName.trim() && newName.trim() !== cat.name) {
+      cat.name = newName.trim();
+      await saveCategories();
+      renderCatBar();
+      renderCurrentView();
+    }
+    return;
+  }
+
   const pill = e.target.closest('.cat-pill[data-cat-id]');
   if (!pill) return;
-  if (e.target.closest('.cat-pill-remove')) return; // ignore remove button
+  if (e.target.closest('.cat-pill-remove')) return;
   const catId = pill.dataset.catId;
   const cat = categories.find(c => c.id === catId);
   if (!cat) return;
@@ -874,6 +1021,17 @@ document.getElementById('modalDeleteBtn')?.addEventListener('click', async () =>
   } catch (err) { showToast('删除失败：' + err.message); }
 });
 
+// ---- Stack clear button ----
+document.getElementById('stackClearBtn')?.addEventListener('click', clearStack);
+
+// ---- Stack horizontal scroll with mouse wheel ----
+document.getElementById('stackTrackWrapper')?.addEventListener('wheel', (e) => {
+  if (Math.abs(e.deltaY) > Math.abs(e.deltaX)) {
+    e.preventDefault();
+    e.currentTarget.scrollLeft += e.deltaY;
+  }
+}, { passive: false });
+
 
 /* ---- Initialize ---- */
 
@@ -886,12 +1044,13 @@ async function init() {
   await loadBookmarks();
   await loadCategories();
   await loadClickCounts();
+  await loadStackedBookmarks();
   renderCatBar();
   // Default to category view
   currentView = 'category';
   document.querySelectorAll('.toolbar-btn[data-view]').forEach(b => b.classList.remove('active'));
   document.querySelector('.toolbar-btn[data-view="category"]')?.classList.add('active');
-  renderCategoryView();
+  renderCurrentView();
 }
 
 init();
