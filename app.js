@@ -335,6 +335,7 @@ function renderCatBar() {
 
 function renderCategoryView(bookmarksSource) {
   const source = bookmarksSource || allBookmarks;
+  const isSearching = searchQuery.trim().length > 0;
   const grid = document.getElementById('bookmarkGrid');
   grid.style.columns = 'none';
 
@@ -375,7 +376,10 @@ function renderCategoryView(bookmarksSource) {
 
   const html = catIds.map(id => {
     const group = groups[id];
-    const isExpanded = expandedCats.has(id);
+    // 搜索时自动展开有结果的分类，收起无结果的分类
+    const isExpanded = isSearching
+      ? group.bookmarks.length > 0
+      : expandedCats.has(id);
     const rows = group.bookmarks.length > 0
       ? group.bookmarks.map(bm => renderBookmarkRow(bm, false, true)).join('')
       : `<div class="bookmark-row" style="color:var(--muted);font-size:13px;justify-content:center;padding:14px;cursor:default;">拖拽书签到这里</div>`;
@@ -395,13 +399,13 @@ function renderCategoryView(bookmarksSource) {
       <div class="category-bookmarks"${isExpanded ? '' : ' style="display:none"'}>${rows}</div>
     </div>`;
   }).join('') +
-    `<div class="category-card uncategorized${expandedCats.has('_uncategorized') ? ' expanded' : ''}" data-action="toggle-cat" data-cat-id="_uncategorized">
+    `<div class="category-card uncategorized${isSearching ? ' expanded' : (expandedCats.has('_uncategorized') ? ' expanded' : '')}" data-action="toggle-cat" data-cat-id="_uncategorized">
       <div class="category-header">
         <svg class="cat-chevron" xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" stroke-width="2" stroke="currentColor" width="14" height="14"><path stroke-linecap="round" stroke-linejoin="round" d="m8.25 4.5 7.5 7.5-7.5 7.5" /></svg>
         <span class="category-name" style="color:var(--muted);font-style:italic;">未分类</span>
         <span class="category-count">${groups['_uncategorized'].bookmarks.length} 个书签</span>
       </div>
-      <div class="category-bookmarks"${expandedCats.has('_uncategorized') ? '' : ' style="display:none"'}>${uncatRows}</div>
+      <div class="category-bookmarks"${isSearching ? '' : (expandedCats.has('_uncategorized') ? '' : ' style="display:none"')}>${uncatRows}</div>
     </div>`;
 
   grid.innerHTML = html;
